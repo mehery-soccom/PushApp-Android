@@ -1,0 +1,5 @@
+<resources>
+    <declare-styleable name="MeSendPlaceholderView">
+        <attr name="placeholderId" format="string" />
+    </declare-styleable>
+</resources>

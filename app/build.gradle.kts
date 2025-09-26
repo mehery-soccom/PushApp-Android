@@ -43,6 +43,7 @@ android {
 dependencies {
     implementation(project(":pushapp"))
     implementation("com.google.firebase:firebase-messaging:23.1.2")
+    
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
