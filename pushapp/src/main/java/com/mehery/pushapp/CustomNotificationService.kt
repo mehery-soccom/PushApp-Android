@@ -1,4 +1,4 @@
-package com.mehery.admin.mehery_admin
+package com.mehery.pushapp
 
 import android.app.PendingIntent
 import android.content.Context
@@ -13,6 +13,7 @@ import android.os.Looper
 import android.app.NotificationManager
 import android.graphics.drawable.GradientDrawable
 import com.mehery.pushapp.R
+
 
 class CustomNotificationService(private val context: Context) {
 

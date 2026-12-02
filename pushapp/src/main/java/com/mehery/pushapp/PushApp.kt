@@ -2,7 +2,11 @@ package com.mehery.pushapp
 
 import android.app.Activity
 import android.content.Context
-import android.util.Log
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.Manifest
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.messaging.FirebaseMessaging
 import okhttp3.*
@@ -12,8 +16,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.lang.ref.WeakReference
+import java.util.concurrent.TimeUnit
 import android.os.Handler
 import android.os.Looper
+import android.os.Build
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import androidx.core.text.HtmlCompat
@@ -21,11 +27,22 @@ import kotlinx.coroutines.flow.SharedFlow
 
 class PushApp private constructor() {
 
+    private enum class SdkLifecycle {
+        NOT_INITIALIZED,
+        INITIALIZED,
+        REGISTERED,
+        LOGGED_IN,
+    }
+
     private var initialized = false
+    private var lifecycleState = SdkLifecycle.NOT_INITIALIZED
     private lateinit var context: Context
     private var serverUrl: String = ""
+    private var sandbox: Boolean = false
     private var tenant: String = ""
     private var channelId: String = ""
+    private var pushAppId: String = ""
+    private var appSecretKey: String = ""
     private var userId: String? = null
     private var guestId: String? = null
 
@@ -34,8 +51,26 @@ class PushApp private constructor() {
 
     private var webSocketManager: WebSocketManager? = null
     private var currentActivityRef: WeakReference<Activity>? = null
+    private var lastAppOpenSentAt = 0L
+    private var deviceLinkCompleted = false
+    private var lastSuccessfulProfileRequestFingerprint: String? = null
+
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .addInterceptor(ApiSlackLoggingInterceptor())
+        .build()
 
     companion object {
+        private const val APP_OPEN_DEBOUNCE_MS = 3000L
+        private const val IN_APP_POLL_DELAY_MS = 2000L
+        private const val REGISTER_MAX_ATTEMPTS = 3
+        private const val REGISTER_RETRY_DELAY_MS = 1000L
+        private const val PREF_GUEST_ID = "pushapp_guest_id"
+        private const val PREF_DEVICE_LINKED = "pushapp_device_linked"
+        private const val PREF_APP_INSTALL_SENT = "pushapp_app_install_sent"
+        private const val PREF_SYNCED_PUSH_TOKEN = "pushapp_synced_push_token"
+
         @Volatile
         private var instance: PushApp? = null
 
@@ -45,45 +80,253 @@ class PushApp private constructor() {
             }
     }
 
-    fun initialize(context: Context, identifier: String, sandbox: Boolean = false) {
-        if (initialized) return
-        initialized = true
+    fun initialize(
+        context: Context,
+        appId: String,
+        pushAppId: String = "",
+        appSecretKey: String = "",
+        sandbox: Boolean = false,
+        slackWebhookUrl: String? = null,
+        debugMode: Boolean = false,
+    ): Boolean {
+        PushAppLogger.configure(debugMode)
+        SlackApiLogger.configure(slackWebhookUrl)
+        this.pushAppId = pushAppId
+        this.appSecretKey = appSecretKey
+        if (initialized) {
+            PushAppLogger.debug("PushApp", "Already initialized; updated API credentials and logging config")
+            return lifecycleState != SdkLifecycle.NOT_INITIALIZED
+        }
+
         this.context = context.applicationContext
 
-        val parts = identifier.split("#")
-        if (parts.size == 2) {
-            tenant = parts[0]
-            channelId = parts[1]
+        // Preferred app id is the full channel id (e.g. demo_1763369170735).
+        // Tenant is the prefix before the first '_'. A legacy tenant#channelId value is still accepted.
+        val hash = appId.indexOf('#')
+        if (hash > 0 && hash < appId.length - 1) {
+            tenant = appId.substring(0, hash)
+            channelId = appId.substring(hash + 1)
         } else {
-            Log.e("PushApp", "Invalid identifier format, expected tenant#channelId")
-            return
+            val underscore = appId.indexOf('_')
+            if (underscore <= 0 || underscore >= appId.length - 1) {
+                PushAppLogger.error(
+                    "PushApp",
+                    "Initialize failed: invalid app id (expected tenant_channelId, e.g. demo_1763369170735, got: $appId)",
+                )
+                initialized = false
+                lifecycleState = SdkLifecycle.NOT_INITIALIZED
+                return false
+            }
+            tenant = appId.substring(0, underscore)
+            channelId = appId
+        }
+
+        initialized = true
+        this.sandbox = sandbox
+
+        // Set serverUrl BEFORE other operations that might need it
+        serverUrl = if (sandbox) "https://$tenant.pushapp.co.in" else "https://$tenant.pushapp.ai"
+        lifecycleState = SdkLifecycle.INITIALIZED
+        PushAppLogger.debug("PushApp", "SDK initialized — next: call register() with push token, then login()")
+        PushAppLogger.debug("PushApp", "Server URL: $serverUrl")
+        PushAppLogger.debug("PushApp", "Channel ID: $channelId")
+        PushAppLogger.debug("PushApp", "Tenant: $tenant")
+        PushAppLogger.debug("PushApp", "Sandbox: $sandbox")
+
+        // Initialize Firebase before other operations
+        // Note: Firebase might already be initialized by the app's Application class
+        try {
+            // Check if Firebase is already initialized
+            try {
+                FirebaseApp.getInstance()
+                PushAppLogger.debug("PushApp", "Firebase already initialized")
+            } catch (e: IllegalStateException) {
+                // Not initialized, try to initialize
+                // This might fail if google-services.json is missing or Firebase isn't configured
+                try {
+                    FirebaseApp.initializeApp(this.context)
+                    PushAppLogger.debug("PushApp", "Firebase initialized successfully")
+                } catch (initException: Exception) {
+                    PushAppLogger.warn("PushApp", "Firebase initialization failed (may not be configured): ${initException.message}")
+                    // Continue without Firebase - push notifications won't work but other features can
+                }
+            }
+        } catch (e: Exception) {
+            PushAppLogger.warn("PushApp", "Firebase check failed: ${e.message}")
+            // Continue without Firebase - push notifications won't work but other features can
         }
 
         val prefs = context.getSharedPreferences("PushAppPrefs", Context.MODE_PRIVATE)
+        val devicePrefs = context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+        guestId = devicePrefs.getString(PREF_GUEST_ID, null)?.takeIf { it.isNotEmpty() }
+
         val savedUserId = prefs.getString("pushapp_user_id", null)
         if (!savedUserId.isNullOrEmpty()) {
             this.userId = savedUserId
-            Log.d("PushApp", "Restored userId from storage: $savedUserId")
+            deviceLinkCompleted = if (prefs.contains(PREF_DEVICE_LINKED)) {
+                prefs.getBoolean(PREF_DEVICE_LINKED, false)
+            } else {
+                true // legacy: userId was only persisted after a successful device link
+            }
+            PushAppLogger.debug("PushApp", "Restored userId from storage")
+        }
+
+        if (hasRegistered()) {
+            lifecycleState = if (userId != null) SdkLifecycle.LOGGED_IN else SdkLifecycle.REGISTERED
+            PushAppLogger.debug("PushApp", "Restored session: device already registered")
             flushBufferedEvents()
-            connectSocket()
+            if (userId != null || guestId != null) {
+                connectSocket()
+            }
+            notifyAppOpen()
         }
 
-
-
-        serverUrl = if (sandbox) "https://$tenant.pushapp.co.in" else "https://$tenant.pushapp.com"
-        Log.d("PushApp", "Server URL: $serverUrl")
-        Log.d("PushApp", "Channel ID: $channelId")
-
-        try {
-            FirebaseApp.initializeApp(this.context)
-        } catch (e: Exception) {
-            Log.d("PushApp", "Firebase initialization failed or already done: ${e.message}")
+        devicePrefs.getString("fcm_token", null)?.takeIf { it.isNotEmpty() }?.let { cached ->
+            PushAppLogger.logPushToken("PushApp", "FCM token (stored)", cached)
         }
-
         registerDeviceToken()
+
+        return true
     }
 
+    fun onAppForegrounded() {
+        notifyAppOpen()
+    }
+
+    /**
+     * Android 13+ requires runtime POST_NOTIFICATIONS or system notifications are silently dropped.
+     */
+    fun ensureNotificationPermission(activity: Activity) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            PushAppLogger.debug("PushApp", "POST_NOTIFICATIONS already granted")
+            return
+        }
+        PushAppLogger.debug("PushApp", "Requesting POST_NOTIFICATIONS permission")
+        ActivityCompat.requestPermissions(
+            activity,
+            arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+            1001,
+        )
+    }
+
+    private fun notifyAppOpen() {
+        if (!initialized || serverUrl.isEmpty()) return
+        if (lifecycleState.ordinal < SdkLifecycle.REGISTERED.ordinal) return
+        if (userId == null && guestId == null) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastAppOpenSentAt < APP_OPEN_DEBOUNCE_MS) return
+        lastAppOpenSentAt = now
+
+        PushAppLogger.debug("PushApp", "Sending app_open event")
+        sendEvent("app_open", mapOf("compare" to channelId))
+    }
+
+    private fun hasAppInstallSent(): Boolean {
+        if (!::context.isInitialized) return false
+        return context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+            .getBoolean(PREF_APP_INSTALL_SENT, false)
+    }
+
+    private fun setAppInstallSent() {
+        if (!::context.isInitialized) return
+        context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_APP_INSTALL_SENT, true)
+            .apply()
+    }
+
+    /** Sent once per device when `/pushapp/api/device/register` succeeds for the first time. */
+    private fun notifyAppInstall() {
+        if (!initialized || serverUrl.isEmpty()) return
+        if (hasAppInstallSent()) return
+        if (userId == null && guestId == null) return
+
+        setAppInstallSent()
+        PushAppLogger.debug("PushApp", "Sending app_install event")
+        sendEvent("app_install", mapOf("compare" to channelId))
+    }
+
+    private fun persistGuestId(guest: String?) {
+        guestId = guest?.takeIf { it.isNotEmpty() }
+        val editor = context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE).edit()
+        if (guestId != null) {
+            editor.putString(PREF_GUEST_ID, guestId)
+        } else {
+            editor.remove(PREF_GUEST_ID)
+        }
+        editor.apply()
+    }
+
+    private fun logSequenceError(required: String, actual: SdkLifecycle) {
+        PushAppLogger.error(
+            "PushApp",
+            "SDK call order violation: $required (current state: $actual). " +
+                "Required order: initialize() → register() → login()",
+        )
+    }
+
+    fun isDeviceLinkCompleted(): Boolean = deviceLinkCompleted
+
+    private fun setDeviceLinkCompleted(linked: Boolean) {
+        deviceLinkCompleted = linked
+        if (!::context.isInitialized) return
+        context.getSharedPreferences("PushAppPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(PREF_DEVICE_LINKED, linked)
+            .apply()
+    }
+
+    fun isInitialized(): Boolean = lifecycleState != SdkLifecycle.NOT_INITIALIZED
+
     // ------------------ Persistent Device ID ------------------
+
+    private fun mapToJsonObject(map: Map<String, Any>): JSONObject {
+        val j = JSONObject()
+        map.forEach { (k, v) ->
+            j.put(k, when (v) {
+                is Map<*, *> -> mapToJsonObject(v as Map<String, Any>)
+                is List<*> -> JSONArray(v)
+                else -> v
+            })
+        }
+        return j
+    }
+
+    private fun mapToCanonicalJsonObject(map: Map<String, Any>): JSONObject {
+        val j = JSONObject()
+        map.keys.sorted().forEach { key ->
+            j.put(key, valueToCanonicalJson(map[key]!!))
+        }
+        return j
+    }
+
+    private fun valueToCanonicalJson(value: Any): Any {
+        return when (value) {
+            is Map<*, *> -> mapToCanonicalJsonObject(value as Map<String, Any>)
+            is List<*> -> JSONArray(
+                value.map { item ->
+                    if (item is Map<*, *>) mapToCanonicalJsonObject(item as Map<String, Any>) else item
+                },
+            )
+            else -> value
+        }
+    }
+
+    private fun profileRequestFingerprint(
+        code: String,
+        additionalInfo: Map<String, Any>,
+        cohorts: Map<String, Any>,
+    ): String {
+        return JSONObject().apply {
+            put("code", code)
+            put("additionalInfo", mapToCanonicalJsonObject(additionalInfo))
+            put("cohorts", mapToCanonicalJsonObject(cohorts))
+        }.toString()
+    }
 
     private fun getPersistentDeviceId(): String {
         val prefs = context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
@@ -97,7 +340,7 @@ class PushApp private constructor() {
             val timestamp = System.currentTimeMillis()
             persistentId = "${rawDeviceId}_$timestamp"
             prefs.edit().putString("persistent_device_id", persistentId).apply()
-            Log.d("PushApp", "Generated persistent device ID: $persistentId")
+            PushAppLogger.debug("PushApp", "Generated persistent device ID: $persistentId")
         }
 
         return persistentId
@@ -113,7 +356,34 @@ class PushApp private constructor() {
         prefs.edit().putBoolean("registered", true).apply()
     }
 
+    private fun clearRegisteredState() {
+        context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("registered", false)
+            .remove(PREF_SYNCED_PUSH_TOKEN)
+            .apply()
+        persistGuestId(null)
+        lifecycleState = SdkLifecycle.INITIALIZED
+    }
+
+    /** After successful device delink, register again as a fresh guest device. */
+    private fun reregisterDeviceAfterDelink() {
+        val prefs = context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+        val token = prefs.getString("fcm_token", null)
+        clearRegisteredState()
+        if (token.isNullOrBlank()) {
+            PushAppLogger.warn("PushApp", "Cannot re-register after delink: no cached FCM token")
+            return
+        }
+        PushAppLogger.debug("PushApp", "Delink complete — re-registering device")
+        postDeviceRegister("android", token, callback = null)
+    }
+
     // ------------------ Page tracking ------------------
+
+    fun setCurrentActivity(activity: Activity?) {
+        currentActivityRef = if (activity != null) WeakReference(activity) else null
+    }
 
     fun setPageName(activity: Activity?, name: String) {
         currentActivityRef = WeakReference(activity)
@@ -127,26 +397,125 @@ class PushApp private constructor() {
 
     // ------------------ Device Token ------------------
 
+    private fun pushTokenPrefs() =
+        context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+
+    private fun cachePushTokenLocally(token: String) {
+        pushTokenPrefs().edit().putString("fcm_token", token).apply()
+    }
+
+    /** Token last acknowledged by register or update API. */
+    private fun getSyncedPushToken(): String? {
+        val prefs = pushTokenPrefs()
+        val synced = prefs.getString(PREF_SYNCED_PUSH_TOKEN, null)?.takeIf { it.isNotEmpty() }
+        if (synced != null) return synced
+        // Legacy installs: treat cached FCM as synced when already registered.
+        return if (hasRegistered()) prefs.getString("fcm_token", null)?.takeIf { it.isNotEmpty() } else null
+    }
+
+    private fun setSyncedPushToken(token: String) {
+        pushTokenPrefs().edit()
+            .putString(PREF_SYNCED_PUSH_TOKEN, token)
+            .putString("fcm_token", token)
+            .apply()
+    }
+
+    private fun tokenContactId(): String? {
+        val guest = guestId ?: pushTokenPrefs().getString(PREF_GUEST_ID, null)?.takeIf { it.isNotEmpty() }
+        return guest?.let { "${it}_${getPersistentDeviceId()}" }
+    }
+
+    /**
+     * After successful register: if token differs from last sync, POST /pushapp/api/update/token.
+     * Never calls register again when the device is already registered.
+     */
+    private fun handlePushTokenAfterRegister(
+        newToken: String,
+        callback: ((Boolean) -> Unit)? = null,
+    ): Boolean {
+        if (newToken.isBlank()) return false
+        cachePushTokenLocally(newToken)
+
+        if (!hasRegistered()) {
+            return false
+        }
+
+        val synced = getSyncedPushToken()
+        if (synced == newToken) {
+            PushAppLogger.debug("PushApp", "Push token unchanged from last sync — skipping update API")
+            callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(true) } }
+            return true
+        }
+
+        val contactId = tokenContactId()
+        if (contactId == null) {
+            PushAppLogger.error("PushApp", "Cannot update push token: guestId missing (complete register first)")
+            callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(false) } }
+            return false
+        }
+
+        PushAppLogger.debug("PushApp", "Push token changed — calling update API")
+        updateDeviceToken(newToken, contactId, callback)
+        return true
+    }
+
     private fun registerDeviceToken() {
+        // Verify Firebase is initialized before proceeding
+        try {
+            FirebaseApp.getInstance()
+        } catch (e: IllegalStateException) {
+            PushAppLogger.warn("PushApp", "Cannot register device token: Firebase not initialized. Push notifications will not be available.")
+            return
+        }
+
         FirebaseMessaging.getInstance().token.addOnCompleteListener { task ->
             if (!task.isSuccessful) {
-                Log.w("PushApp", "Fetching FCM token failed", task.exception)
+                PushAppLogger.warn("PushApp", "❌ Fetching FCM token failed", task.exception)
                 return@addOnCompleteListener
             }
-            val token = task.result
-            Log.d("PushApp", "FCM Token: $token")
-            token?.let { sendTokenToServer("android", it) }
+
+            val newToken = task.result
+            PushAppLogger.logPushToken("PushApp", "FCM token", newToken.orEmpty())
+
+            if (newToken.isNullOrEmpty()) {
+                PushAppLogger.warn("PushApp", "⚠️ Empty FCM token received.")
+                return@addOnCompleteListener
+            }
+
+            val prefs = pushTokenPrefs()
+            val lastToken = prefs.getString("fcm_token", null)
+            if (lastToken != null) {
+                PushAppLogger.debug("PushApp", "Cached FCM token present")
+            } else {
+                PushAppLogger.debug("PushApp", "No cached FCM token")
+            }
+
+            cachePushTokenLocally(newToken)
+
+            if (hasRegistered()) {
+                handlePushTokenAfterRegister(newToken)
+                return@addOnCompleteListener
+            }
+
+            if (lastToken == newToken) {
+                PushAppLogger.debug("PushApp", "Token unchanged — waiting for register()")
+            } else {
+                PushAppLogger.debug("PushApp", "New FCM token cached — call register() to register with server")
+            }
         }
     }
 
+
+
     fun handleDeviceToken(token: String) {
-        Log.d("PushApp", "Handling device token: $token")
-        sendTokenToServer("android", token)
+        PushAppLogger.logPushToken("PushApp", "FCM token (onNewToken)", token)
+        PushAppLogger.debug("PushApp", "Handling device token refresh")
+        handlePushTokenAfterRegister(token)
     }
 
     // ------------------ Headers ------------------
 
-    private fun getDeviceHeaders(): Map<String, String> {
+    fun getDeviceHeaders(): Map<String, String> {
         val headers = mutableMapOf<String, String>()
         val deviceId = getPersistentDeviceId()
         val locale = context.resources.configuration.locales[0]
@@ -169,12 +538,22 @@ class PushApp private constructor() {
         headers["X-Boot-Time"] = android.os.Build.BOOTLOADER ?: ""
         headers["X-Bundle-ID"] = context.packageName
 
+        if (pushAppId.isNotEmpty()) {
+            headers["x-app-id"] = pushAppId
+        }
+        if (appSecretKey.isNotEmpty()) {
+            headers["x-app-key"] = appSecretKey
+        }
+
+        headers["sdk_framework"] = "android"
+        headers["sdk_version"] = com.mehery.pushapp.BuildConfig.VERSION_NAME
+
         try {
             val packageInfo = context.packageManager.getPackageInfo(context.packageName, 0)
             headers["X-App-Version"] = packageInfo.versionName ?: ""
             headers["X-SDK-Version"] = packageInfo.longVersionCode.toString()
         } catch (e: Exception) {
-            Log.e("PushApp", "Failed to get package info: ${e.message}")
+            PushAppLogger.error("PushApp", "Failed to get package info: ${e.message}")
         }
 
         return headers
@@ -182,13 +561,55 @@ class PushApp private constructor() {
 
     // ------------------ Registration ------------------
 
-    private fun sendTokenToServer(platform: String, token: String) {
-        if (hasRegistered()) {
-            Log.d("PushApp", "Device already registered. Skipping registration.")
+    /**
+     * POST push token to `/pushapp/api/device/register`.
+     * Skips the API when the device is already registered with the same FCM token.
+     * Call from Capacitor after you obtain FCM (Android) or APNs/FCM (iOS) token in JS/native.
+     */
+    fun register(token: String, callback: (Boolean) -> Unit) {
+        if (lifecycleState == SdkLifecycle.NOT_INITIALIZED || serverUrl.isEmpty()) {
+            logSequenceError("register() requires initialize() first", lifecycleState)
+            Handler(Looper.getMainLooper()).post { callback(false) }
             return
         }
+        val prefs = context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE)
+        val tokenToSend = token.ifBlank {
+            prefs.getString("fcm_token", null).orEmpty()
+        }
+        if (tokenToSend.isBlank()) {
+            PushAppLogger.error("PushApp", "register() failed: push token is empty (wait for FCM token or pass fcmToken from JS)")
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        if (token.isBlank()) {
+            PushAppLogger.debug("PushApp", "Using cached FCM token for register()")
+        }
+        PushAppLogger.logPushToken("PushApp", "FCM token (register)", tokenToSend)
+        if (hasRegistered()) {
+            if (lifecycleState == SdkLifecycle.INITIALIZED) {
+                lifecycleState = SdkLifecycle.REGISTERED
+            }
+            if (guestId == null) {
+                guestId = prefs.getString(PREF_GUEST_ID, null)?.takeIf { it.isNotEmpty() }
+            }
+            if (handlePushTokenAfterRegister(tokenToSend, callback)) {
+                notifyAppOpen()
+                return
+            }
+            PushAppLogger.error("PushApp", "Device registered but push token update could not run")
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        postDeviceRegister("android", tokenToSend, callback = callback)
+    }
 
-        val url = "$serverUrl/pushapp/api/register"
+    private fun postDeviceRegister(
+        platform: String,
+        token: String,
+        callback: ((Boolean) -> Unit)?,
+        attempt: Int = 1,
+    ) {
+        val url = "$serverUrl/pushapp/api/device/register"
 
         val json = JSONObject().apply {
             put("platform", platform)
@@ -202,50 +623,117 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "SendToken API URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "SendToken API URL: $url (attempt $attempt/$REGISTER_MAX_ATTEMPTS)")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Failed to send token to server: ${e.message}")
+                if (attempt < REGISTER_MAX_ATTEMPTS) {
+                    PushAppLogger.warn(
+                        "PushApp",
+                        "Register API failed (attempt $attempt/$REGISTER_MAX_ATTEMPTS): ${e.message} — retrying",
+                    )
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        postDeviceRegister(platform, token, callback, attempt + 1)
+                    }, REGISTER_RETRY_DELAY_MS)
+                    return
+                }
+                PushAppLogger.error(
+                    "PushApp",
+                    "Register API failed after $REGISTER_MAX_ATTEMPTS attempts: ${e.message}",
+                )
+                callback?.let { cb ->
+                    Handler(Looper.getMainLooper()).post { cb(false) }
+                }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val responseBody = response.body?.string()
-                if (response.isSuccessful) {
-                    Log.d("PushApp", "SendToken API success, code=${response.code}")
-                    Log.d("PushApp", "Response Body: $responseBody")
+                val success = response.isSuccessful
+                response.close()
+
+                if (success) {
+                    PushAppLogger.debug("PushApp", "SendToken API success, code=${response.code}")
+                    PushAppLogger.debug("PushApp", "Response Body: $responseBody")
                     setRegistered()
+                    lifecycleState = SdkLifecycle.REGISTERED
+                    PushAppLogger.debug("PushApp", "SDK registered — next: call login()")
+                    context.getSharedPreferences("pushapp_prefs", Context.MODE_PRIVATE).edit()
+                        .putString("fcm_token", token)
+                        .apply()
+                    setSyncedPushToken(token)
 
                     try {
                         val responseJson = JSONObject(responseBody ?: "{}")
                         val device = responseJson.optJSONObject("device")
-                        guestId = device?.optString("user_id")
-                        Log.d("PushApp", "Guest ID: $guestId")
+                        persistGuestId(device?.optString("user_id"))
+                        PushAppLogger.debug("PushApp", "Guest ID: $guestId")
                     } catch (e: Exception) {
-                        Log.e("PushApp", "Error parsing sendToken response: ${e.message}")
+                        PushAppLogger.error("PushApp", "Error parsing sendToken response: ${e.message}")
                     }
 
                     flushBufferedEvents()
-                    sendEvent("app_open", emptyMap())
-                } else {
-                    Log.e("PushApp", "SendToken API failed: HTTP ${response.code}")
-                    Log.e("PushApp", "Response Body: $responseBody")
+                    notifyAppInstall()
+                    notifyAppOpen()
+                    callback?.let { cb ->
+                        Handler(Looper.getMainLooper()).post { cb(true) }
+                    }
+                    return
                 }
-                response.close()
+
+                PushAppLogger.error("PushApp", "SendToken API failed: HTTP ${response.code}")
+                PushAppLogger.error("PushApp", "Response Body: $responseBody")
+
+                if (attempt < REGISTER_MAX_ATTEMPTS) {
+                    PushAppLogger.warn(
+                        "PushApp",
+                        "Register API failed (attempt $attempt/$REGISTER_MAX_ATTEMPTS) — retrying",
+                    )
+                    Handler(Looper.getMainLooper()).postDelayed({
+                        postDeviceRegister(platform, token, callback, attempt + 1)
+                    }, REGISTER_RETRY_DELAY_MS)
+                    return
+                }
+
+                PushAppLogger.error("PushApp", "Register API failed after $REGISTER_MAX_ATTEMPTS attempts")
+                callback?.let { cb ->
+                    Handler(Looper.getMainLooper()).post { cb(false) }
+                }
             }
         })
     }
 
     // ------------------ Login ------------------
 
-    fun login(userId: String) {
+    /**
+     * Links the device to [userId]. Invokes [callback] on the main thread when the
+     * `/pushapp/api/device/link` request finishes — only then is [isDeviceLinkCompleted] true.
+     */
+    fun login(userId: String, callback: (Boolean) -> Unit) {
+        if (lifecycleState == SdkLifecycle.NOT_INITIALIZED || serverUrl.isEmpty()) {
+            logSequenceError("login() requires initialize() first", lifecycleState)
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        if (lifecycleState == SdkLifecycle.INITIALIZED) {
+            logSequenceError("login() requires register() first", lifecycleState)
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        if (userId.isBlank()) {
+            PushAppLogger.error("PushApp", "login() failed: userId is empty")
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+
         this.userId = userId
-        val url = "$serverUrl/pushapp/api/register/user"
+        lifecycleState = SdkLifecycle.LOGGED_IN
+        setDeviceLinkCompleted(false)
+        val url = "$serverUrl/pushapp/api/device/link"
 
         val json = JSONObject().apply {
             put("user_id", userId)
@@ -258,34 +746,184 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "Login API URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "Login API URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Login API failed: ${e.message}")
+                PushAppLogger.error("PushApp", "Login API failed: ${e.message}")
+                revertFailedLogin()
+                Handler(Looper.getMainLooper()).post { callback(false) }
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val responseBody = response.body?.string()
-                if (response.isSuccessful) {
-                    // Persist userId in SharedPreferences
+                val success = response.isSuccessful
+                if (success) {
                     val prefs = context.getSharedPreferences("PushAppPrefs", Context.MODE_PRIVATE)
                     prefs.edit().putString("pushapp_user_id", userId).apply()
-                    Log.d("PushApp", "Login API success, code=${response.code}")
-                    Log.d("PushApp", "Response Body: $responseBody")
+                    setDeviceLinkCompleted(true)
+                    PushAppLogger.debug("PushApp", "Login API success, code=${response.code}")
+                    PushAppLogger.debug("PushApp", "Response Body: $responseBody")
 
                     flushBufferedEvents()
                     connectSocket()
                 } else {
-                    Log.e("PushApp", "Login API failed: HTTP ${response.code}")
-                    Log.e("PushApp", "Response Body: $responseBody")
+                    PushAppLogger.error("PushApp", "Login API failed: HTTP ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $responseBody")
+                    revertFailedLogin()
                 }
                 response.close()
+                Handler(Looper.getMainLooper()).post { callback(success) }
+            }
+        })
+    }
+
+    private fun revertFailedLogin() {
+        userId = null
+        setDeviceLinkCompleted(false)
+        lifecycleState = if (hasRegistered()) SdkLifecycle.REGISTERED else SdkLifecycle.INITIALIZED
+        context.getSharedPreferences("PushAppPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove("pushapp_user_id")
+            .apply()
+    }
+
+    fun logout(callback: (Boolean) -> Unit) {
+        if (lifecycleState == SdkLifecycle.NOT_INITIALIZED || serverUrl.isEmpty()) {
+            logSequenceError("logout() requires initialize() first", lifecycleState)
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+
+        val delinkUserId = userId
+        clearLocalUserSession()
+
+        if (delinkUserId.isNullOrBlank()) {
+            Handler(Looper.getMainLooper()).post { callback(true) }
+            return
+        }
+
+        val url = "$serverUrl/pushapp/api/device/delink"
+        val json = JSONObject().apply {
+            put("user_id", delinkUserId)
+            put("device_id", getPersistentDeviceId())
+            put("channel_id", channelId)
+        }
+
+        val body = json.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val requestBuilder = Request.Builder().url(url).post(body)
+        getDeviceHeaders().forEach { (k, v) -> requestBuilder.addHeader(k, v) }
+
+        httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                PushAppLogger.error("PushApp", "Logout delink API failed: ${e.message}")
+                Handler(Looper.getMainLooper()).post { callback(false) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val success = response.isSuccessful
+                if (!success) {
+                    PushAppLogger.error("PushApp", "Logout delink API failed: HTTP ${response.code}")
+                } else {
+                    reregisterDeviceAfterDelink()
+                }
+                response.close()
+                Handler(Looper.getMainLooper()).post { callback(success) }
+            }
+        })
+    }
+
+    private fun clearLocalUserSession() {
+        userId = null
+        setDeviceLinkCompleted(false)
+        lastSuccessfulProfileRequestFingerprint = null
+        webSocketManager?.disconnect()
+        webSocketManager = null
+        lifecycleState = if (hasRegistered()) SdkLifecycle.REGISTERED else SdkLifecycle.INITIALIZED
+        context.getSharedPreferences("PushAppPrefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove("pushapp_user_id")
+            .apply()
+    }
+
+    /**
+     * Creates or updates customer profile. Call after login with `code` = userId.
+     * Matches Flutter/iOS: PUT to .../customer/profile?code=... with body { additionalInfo, cohorts, code }.
+     */
+    fun createOrUpdateCustomerProfile(
+        code: String,
+        additionalInfo: Map<String, Any>,
+        cohorts: Map<String, Any>,
+        callback: (Boolean) -> Unit
+    ) {
+        if (serverUrl.isEmpty()) {
+            PushAppLogger.error("PushApp", "PushApp not initialized. Call initialize() first.")
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        if (!deviceLinkCompleted) {
+            PushAppLogger.error(
+                "PushApp",
+                "saveUserData() requires successful login() / device link. " +
+                    "Call login() and wait for /pushapp/api/device/link to succeed.",
+            )
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+        if (code.isEmpty()) {
+            PushAppLogger.error("PushApp", "code is required for customer profile")
+            Handler(Looper.getMainLooper()).post { callback(false) }
+            return
+        }
+
+        val fingerprint = profileRequestFingerprint(code, additionalInfo, cohorts)
+        if (fingerprint == lastSuccessfulProfileRequestFingerprint) {
+            PushAppLogger.debug("PushApp", "Customer profile unchanged — skipping duplicate PUT")
+            Handler(Looper.getMainLooper()).post { callback(true) }
+            return
+        }
+
+        val encodedCode = java.net.URLEncoder.encode(code, "UTF-8")
+        val url = "$serverUrl/pushapp/api/v1/customer/profile?code=$encodedCode"
+
+        val bodyJson = JSONObject().apply {
+            put("additionalInfo", mapToJsonObject(additionalInfo))
+            put("cohorts", mapToJsonObject(cohorts))
+            put("code", code)
+        }
+
+        val requestBody = bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType())
+        val requestBuilder = Request.Builder().url(url).put(requestBody)
+            .addHeader("Content-Type", "application/json")
+
+        getDeviceHeaders().forEach { (k, v) ->
+            requestBuilder.addHeader(k, v)
+        }
+
+        PushAppLogger.debug("PushApp", "Customer profile PUT: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${bodyJson.toString(2)}")
+
+        httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                PushAppLogger.error("PushApp", "Customer profile request failed: ${e.message}")
+                Handler(Looper.getMainLooper()).post { callback(false) }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val success = response.isSuccessful
+                PushAppLogger.debug("PushApp", "Customer profile response: ${response.code}")
+                if (!success) {
+                    PushAppLogger.error("PushApp", "Response body: ${response.body?.string()}")
+                } else {
+                    lastSuccessfulProfileRequestFingerprint = fingerprint
+                }
+                response.close()
+                Handler(Looper.getMainLooper()).post { callback(success) }
             }
         })
     }
@@ -293,6 +931,12 @@ class PushApp private constructor() {
     // ------------------ Send Event ------------------
 
     fun sendEvent(eventName: String, eventData: Map<String, Any>) {
+        if (serverUrl.isEmpty()) {
+            PushAppLogger.error("PushApp", "PushApp not initialized. Call initialize() first.")
+            bufferEvent(eventName, eventData)
+            return
+        }
+        
         val userIdToUse = userId ?: guestId
         if (userIdToUse == null) {
             bufferEvent(eventName, eventData)
@@ -313,36 +957,94 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "Event Triggered: $eventName")
-        Log.d("PushApp", "Event Data: $eventData")
-        Log.d("PushApp", "Event URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "Event Triggered: $eventName")
+        PushAppLogger.debug("PushApp", "Event Data: $eventData")
+        PushAppLogger.debug("PushApp", "Event URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Event send failed: ${e.message}")
+                PushAppLogger.error("PushApp", "Event send failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val bodyStr = response.body?.string()
                 if (response.isSuccessful) {
-                    Log.d("PushApp", "Event sent successfully")
-                    Log.d("PushApp", "Response Body: $bodyStr")
-                    Handler(Looper.getMainLooper()).postDelayed({
-                        userId?.let { pollForInApp(it) }
-                    }, 2000)
+                    PushAppLogger.debug("PushApp", "Event sent successfully")
+                    PushAppLogger.debug("PushApp", "Response Body: $bodyStr")
+                    scheduleInAppPollAfterEvent()
                 } else {
-                    Log.e("PushApp", "Failed to send event: ${response.code}")
-                    Log.e("PushApp", "Response Body: $bodyStr")
+                    PushAppLogger.error("PushApp", "Failed to send event: ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $bodyStr")
                 }
                 response.close()
             }
         })
     }
+
+    private fun updateDeviceToken(
+        token: String,
+        contactId: String,
+        callback: ((Boolean) -> Unit)? = null,
+    ) {
+        if (!hasRegistered()) {
+            PushAppLogger.error("PushApp", "Cannot update push token before successful register")
+            callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(false) } }
+            return
+        }
+
+        PushAppLogger.debug("PushApp", "updateDeviceToken() contact_id=$contactId")
+
+        val url = "$serverUrl/pushapp/api/update/token"
+
+        try {
+            val json = JSONObject().apply {
+                put("contact_id", contactId)
+                put("token", token)
+                put("channel_id", channelId)
+            }
+
+            val requestBody = json.toString().toRequestBody("application/json".toMediaType())
+            val requestBuilder = Request.Builder().url(url).post(requestBody)
+
+            getDeviceHeaders().forEach { (k, v) ->
+                requestBuilder.addHeader(k, v)
+            }
+
+            PushAppLogger.debug("PushApp", "Update token URL: $url")
+            PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
+
+            httpClient.newCall(requestBuilder.build()).enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    PushAppLogger.error("PushApp", "Error updating device token: ${e.message}")
+                    callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(false) } }
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val bodyStr = response.body?.string()
+                    val success = response.isSuccessful
+                    if (success) {
+                        PushAppLogger.debug("PushApp", "Token updated successfully on server")
+                        PushAppLogger.debug("PushApp", "Response Body: $bodyStr")
+                        setSyncedPushToken(token)
+                    } else {
+                        PushAppLogger.error("PushApp", "Failed to update token: ${response.code}")
+                        PushAppLogger.error("PushApp", "Response Body: $bodyStr")
+                    }
+                    response.close()
+                    callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(success) } }
+                }
+            })
+        } catch (e: Exception) {
+            PushAppLogger.error("PushApp", "Exception in updateDeviceToken: ${e.message}")
+            callback?.let { cb -> Handler(Looper.getMainLooper()).post { cb(false) } }
+        }
+    }
+
 
     fun ackInApp(messageId: String) {
         val url = "$serverUrl/pushapp/api/v1/notification/in-app/ack"
@@ -357,27 +1059,27 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "Ack Triggered")
-        Log.d("PushApp", "Ack URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "Ack Triggered")
+        PushAppLogger.debug("PushApp", "Ack URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Ack send failed: ${e.message}")
+                PushAppLogger.error("PushApp", "Ack send failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val bodyStr = response.body?.string()
                 if (response.isSuccessful) {
-                    Log.d("PushApp", "Ack sent successfully")
-                    Log.d("PushApp", "Response Body: $bodyStr")
+                    PushAppLogger.debug("PushApp", "Ack sent successfully")
+                    PushAppLogger.debug("PushApp", "Response Body: $bodyStr")
                 } else {
-                    Log.e("PushApp", "Failed to send ack: ${response.code}")
-                    Log.e("PushApp", "Response Body: $bodyStr")
+                    PushAppLogger.error("PushApp", "Failed to send ack: ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $bodyStr")
                 }
                 response.close()
             }
@@ -391,7 +1093,7 @@ class PushApp private constructor() {
         filterId: String? = null,
         ctaId: String? = null
     ) {
-        val url = "$serverUrl/api/v1/notification/in-app/track"
+        val url = "$serverUrl/pushapp/api/v1/notification/in-app/track"
 
         val json = JSONObject().apply {
             put("messageId", messageId)
@@ -409,27 +1111,79 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "Track Triggered: $event")
-        Log.d("PushApp", "Track URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "Track Triggered: $event")
+        PushAppLogger.debug("PushApp", "Track URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Track send failed: ${e.message}")
+                PushAppLogger.error("PushApp", "Track send failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val bodyStr = response.body?.string()
                 if (response.isSuccessful) {
-                    Log.d("PushApp", "Track sent successfully")
-                    Log.d("PushApp", "Response Body: $bodyStr")
+                    PushAppLogger.debug("PushApp", "Track sent successfully")
+                    PushAppLogger.debug("PushApp", "Response Body: $bodyStr")
                 } else {
-                    Log.e("PushApp", "Failed to send track: ${response.code}")
-                    Log.e("PushApp", "Response Body: $bodyStr")
+                    PushAppLogger.error("PushApp", "Failed to send track: ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $bodyStr")
+                }
+                response.close()
+            }
+        })
+    }
+
+    fun trackNotificationEvent(
+        clickToken: String,
+        event: String,        // "opened" or "cta"
+        ctaId: String? = null
+    ) {
+        val url = "$serverUrl/pushapp/api/v1/notification/push/track"
+
+        val json = JSONObject().apply {
+            put("t", clickToken)
+            put("event", event)
+            ctaId?.let {
+                put("data", JSONObject().apply {
+                    put("ctaId", it)
+                })
+            }
+        }
+
+        println(url)
+
+        val requestBody = json.toString().toRequestBody("application/json".toMediaType())
+        val requestBuilder = Request.Builder().url(url).post(requestBody)
+
+        // Add device headers (same as trackInAppEvent)
+        getDeviceHeaders().forEach { (k, v) ->
+            requestBuilder.addHeader(k, v)
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
+        }
+
+        PushAppLogger.debug("PushApp", "Notification Track Triggered: $event")
+        PushAppLogger.debug("PushApp", "Track URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
+
+        val request = requestBuilder.build()
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                PushAppLogger.error("PushApp", "Notification Track failed: ${e.message}")
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val bodyStr = response.body?.string()
+                if (response.isSuccessful) {
+                    PushAppLogger.debug("PushApp", "Notification Track sent successfully")
+                    PushAppLogger.debug("PushApp", "Response Body: $bodyStr")
+                } else {
+                    PushAppLogger.error("PushApp", "Failed to send Notification Track: ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $bodyStr")
                 }
                 response.close()
             }
@@ -437,7 +1191,16 @@ class PushApp private constructor() {
     }
 
 
+
     // ------------------ Poll In-App ------------------
+
+    /** Schedules in-app poll using logged-in `userId` or pre-login `guestId` as contact_id prefix. */
+    private fun scheduleInAppPollAfterEvent() {
+        val contactUserId = userId ?: guestId ?: return
+        Handler(Looper.getMainLooper()).postDelayed({
+            pollForInApp(contactUserId)
+        }, IN_APP_POLL_DELAY_MS)
+    }
 
     private fun pollForInApp(userId: String) {
         val url = "$serverUrl/pushapp/api/v1/notification/in-app/poll"
@@ -451,35 +1214,39 @@ class PushApp private constructor() {
 
         getDeviceHeaders().forEach { (k, v) ->
             requestBuilder.addHeader(k, v)
-            Log.d("PushApp", "Header: $k = $v")
+            PushAppLogger.debug("PushApp", "Header: $k = $v")
         }
 
-        Log.d("PushApp", "Polling In-App URL: $url")
-        Log.d("PushApp", "Request Body: ${json.toString(2)}")
+        PushAppLogger.debug("PushApp", "Polling In-App URL: $url")
+        PushAppLogger.debug("PushApp", "Request Body: ${json.toString(2)}")
 
         val request = requestBuilder.build()
-        OkHttpClient().newCall(request).enqueue(object : Callback {
+        httpClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                Log.e("PushApp", "Poll in-app failed: ${e.message}")
+                PushAppLogger.error("PushApp", "Poll in-app failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val responseBody = response.body?.string()
                 if (response.isSuccessful) {
-                    Log.d("PushApp", "Poll in-app successful, code=${response.code}")
-                    Log.d("PushApp", "Response Body: $responseBody")
+                    PushAppLogger.debug("PushApp", "Poll in-app successful, code=${response.code}")
+                    PushAppLogger.debug("PushApp", "Response Body: $responseBody")
 
                     if (!responseBody.isNullOrEmpty()) {
                         try {
                             val jsonResponse = JSONObject(responseBody)
                             val success = jsonResponse.optBoolean("success", false)
+                            PushAppLogger.debug("PushApp", "JSON Body: $jsonResponse")
                             if (success) {
                                 val results = jsonResponse.optJSONArray("results")
                                 if (results != null && results.length() > 0) {
-                                    val inAppItems = mutableListOf<Map<String, Any>>()
+                                    val overlayItems = mutableListOf<Map<String, Any>>()
+                                    val inlineItems = mutableListOf<Triple<String, String, String>>()
 
                                     for (i in 0 until results.length()) {
                                         val item = results.getJSONObject(i)
+                                        val messageId = item.optString("messageId")
+                                        val filterId = item.optString("filterId")
                                         val template = item.optJSONObject("template")
                                         val style = template?.optJSONObject("style")
                                         val event = item?.optJSONObject("event")
@@ -514,22 +1281,57 @@ class PushApp private constructor() {
                                             val line1FontColor = style?.optString("line1_font_color").takeIf { it?.isNotBlank() == true }
                                             val line2FontColor = style?.optString("line2_font_color").takeIf { it?.isNotBlank() == true }
 
-                                            Log.d("PushApp", "Emitting tooltip for target=$target, title=$title")
+                                            PushAppLogger.debug("PushApp", "Processing tooltip for target=$target, title=$title")
 
-                                            PushAppEvents.emitTooltip(
-                                                TooltipEvent(
-                                                    target = target,
-                                                    title = title,
-                                                    message = message,
-                                                    icon = iconDecoded.ifBlank { null },
-                                                    bgColor = bgColor,
-                                                    widthPercent = width,
-                                                    line1FontSize = line1FontSize,
-                                                    line2FontSize = line2FontSize,
-                                                    line1FontColor = line1FontColor,
-                                                    line2FontColor = line2FontColor
+                                            // Send ACK for the message
+                                            ackInApp(messageId)
+
+                                            // Check if there's a registered tooltip target for this target ID
+                                            val tooltipTarget = PlaceholderViewManager.getTooltipTarget(target)
+                                            PushAppLogger.debug("PushApp", "Looking for tooltip target: $target")
+                                            PushAppLogger.debug("PushApp", "Available tooltip targets: ${PlaceholderViewManager.getAllTooltipTargetIds()}")
+                                            
+                                            if (tooltipTarget != null) {
+                                                // Display tooltip at registered target position
+                                                PushAppLogger.debug("PushApp", "✅ Found registered tooltip target: $target")
+                                                PushAppLogger.debug("PushApp", "Target coordinates: x=${tooltipTarget.x}, y=${tooltipTarget.y}, width=${tooltipTarget.width}, height=${tooltipTarget.height}")
+                                                currentActivityRef?.get()?.let { activity ->
+                                                    activity.runOnUiThread {
+                                                        InAppDisplay(activity).showTooltipAtPosition(
+                                                            tooltipTarget = tooltipTarget,
+                                                            messageId = messageId,
+                                                            filterId = filterId,
+                                                            title = title,
+                                                            message = message,
+                                                            icon = iconDecoded.ifBlank { null },
+                                                            bgColor = bgColor,
+                                                            widthPercent = width,
+                                                            line1FontSize = line1FontSize,
+                                                            line2FontSize = line2FontSize,
+                                                            line1FontColor = line1FontColor,
+                                                            line2FontColor = line2FontColor,
+                                                            activity = activity
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                // Fallback to emitting tooltip event (for other tooltip systems)
+                                                PushAppLogger.debug("PushApp", "No registered tooltip target found for: $target, emitting tooltip event")
+                                                PushAppEvents.emitTooltip(
+                                                    TooltipEvent(
+                                                        target = target,
+                                                        title = title,
+                                                        message = message,
+                                                        icon = iconDecoded.ifBlank { null },
+                                                        bgColor = bgColor,
+                                                        widthPercent = width,
+                                                        line1FontSize = line1FontSize,
+                                                        line2FontSize = line2FontSize,
+                                                        line1FontColor = line1FontColor,
+                                                        line2FontColor = line2FontColor
+                                                    )
                                                 )
-                                            )
+                                            }
                                             continue
                                         }
 
@@ -541,7 +1343,14 @@ class PushApp private constructor() {
                                         val draggable = style?.optBoolean("draggable") ?: false
                                         var placeholderId = eventData?.optString("compare") ?: ""
 
-                                        inAppItems.add(
+                                        // Inline: route to registered placeholder (after overlays, like iOS)
+                                        if (layoutCode.contains("inline", ignoreCase = true) && placeholderId.isNotBlank()) {
+                                            PushAppLogger.debug("PushApp", "Queued inline for placeholder: $placeholderId")
+                                            inlineItems.add(Triple(placeholderId, messageId, html))
+                                            continue
+                                        }
+
+                                        overlayItems.add(
                                             mapOf(
                                                 "code" to layoutCode,
                                                 "html" to html,
@@ -549,39 +1358,65 @@ class PushApp private constructor() {
                                                 "vertical_align" to vertical_align,
                                                 "draggable" to draggable,
                                                 "horizontal_align" to horizontal_align,
-                                                "placeholderId" to placeholderId
+                                                "placeholderId" to placeholderId,
+                                                "messageId" to messageId,
+                                                "filterId" to filterId
                                             )
                                         )
+
+                                        PushAppLogger.debug("PushApp", "Overlay items queued: ${overlayItems.size}, inline: ${inlineItems.size}")
                                     }
 
-                                    if (inAppItems.isNotEmpty()) {
-                                        currentActivityRef?.get()?.runOnUiThread {
-                                            try {
-                                                Log.d("PushApp", "Displaying ${inAppItems.size} in-app items sequentially")
-                                                val inAppDisplay = InAppDisplay(currentActivityRef?.get()!!)
-                                                inAppDisplay.showInApps(inAppItems)
-                                            } catch (e: Exception) {
-                                                Log.e("PushApp", "Error showing in-app: ${e.message}")
+                                    val dispatchInlineItems = {
+                                        for ((placeholderId, messageId, html) in inlineItems) {
+                                            PushAppLogger.debug("PushApp", "Dispatching to placeholder: $placeholderId")
+                                            ackInApp(messageId)
+                                            PushAppPlaceholderManager.dispatchPlaceholderContent(
+                                                placeholderId,
+                                                messageId,
+                                                html,
+                                            )
+                                        }
+                                    }
+
+                                    val activity = currentActivityRef?.get()
+                                    if (activity == null) {
+                                        PushAppLogger.warn("PushApp", "No activity for in-app display")
+                                        dispatchInlineItems()
+                                    } else if (overlayItems.isNotEmpty()) {
+                                        try {
+                                            PushAppLogger.debug("PushApp", "Displaying ${overlayItems.size} overlay in-app items")
+                                            activity.runOnUiThread {
+                                                InAppDisplay(activity).showInApps(overlayItems) {
+                                                    dispatchInlineItems()
+                                                }
                                             }
+                                        } catch (e: Exception) {
+                                            PushAppLogger.error("PushApp", "Error showing in-app: ${e.message}")
+                                            dispatchInlineItems()
                                         }
                                     } else {
-                                        Log.w("PushApp", "No valid in-app items to display")
+                                        dispatchInlineItems()
+                                    }
+
+                                    if (overlayItems.isEmpty() && inlineItems.isEmpty()) {
+                                        PushAppLogger.warn("PushApp", "No valid in-app items to display")
                                     }
                                 } else {
-                                    Log.w("PushApp", "No in-app notification results found")
+                                    PushAppLogger.warn("PushApp", "No in-app notification results found")
                                 }
                             } else {
-                                Log.w("PushApp", "Poll in-app returned success=false")
+                                PushAppLogger.warn("PushApp", "Poll in-app returned success=false")
                             }
                         } catch (e: Exception) {
-                            Log.e("PushApp", "Error parsing poll in-app response: ${e.message}")
+                            PushAppLogger.error("PushApp", "Error parsing poll in-app response: ${e.message}")
                         }
                     } else {
-                        Log.w("PushApp", "Empty poll in-app response body")
+                        PushAppLogger.warn("PushApp", "Empty poll in-app response body")
                     }
                 } else {
-                    Log.e("PushApp", "Poll in-app failed: HTTP ${response.code}")
-                    Log.e("PushApp", "Response Body: $responseBody")
+                    PushAppLogger.error("PushApp", "Poll in-app failed: HTTP ${response.code}")
+                    PushAppLogger.error("PushApp", "Response Body: $responseBody")
                 }
                 response.close()
             }
@@ -602,7 +1437,7 @@ class PushApp private constructor() {
         eventJson.put("event_data", JSONObject(eventData))
         bufferJsonArray.put(eventJson)
         sharedPrefs.edit().putString("event_buffer", bufferJsonArray.toString()).apply()
-        Log.d("PushApp", "Buffered event: $eventName")
+        PushAppLogger.debug("PushApp", "Buffered event: $eventName")
     }
 
     private fun flushBufferedEvents() {
@@ -611,7 +1446,7 @@ class PushApp private constructor() {
         val bufferJsonArray = JSONArray(sharedPrefs.getString("event_buffer", "[]"))
         if (bufferJsonArray.length() == 0) return
 
-        Log.d("PushApp", "Flushing ${bufferJsonArray.length()} buffered events")
+        PushAppLogger.debug("PushApp", "Flushing ${bufferJsonArray.length()} buffered events")
         for (i in 0 until bufferJsonArray.length()) {
             val item = bufferJsonArray.getJSONObject(i)
             val eventName = item.getString("event_name")
@@ -627,21 +1462,35 @@ class PushApp private constructor() {
 
     private fun connectSocket() {
         val id = userId ?: guestId ?: run {
-            Log.d("PushApp", "No userId or guestId available to connect socket")
+            PushAppLogger.debug("PushApp", "No userId or guestId available to connect socket")
             return
         }
 
         webSocketManager?.disconnect()
-        webSocketManager = WebSocketManager(id, tenant) { data ->
-            Log.d("PushApp", "WebSocket received data: $data")
+        webSocketManager = WebSocketManager(id, tenant, sandbox) { data ->
+            PushAppLogger.debug("PushApp", "WebSocket received data: $data")
             handleSocketMessage(data)
         }
         webSocketManager?.connect()
     }
 
     fun handleNotification(data: Map<String, String>) {
-        Log.d("PushApp", "Handling notification data: $data")
-        // Your in-app notification or callback handling here
+        PushAppLogger.debug("PushApp", "Handling notification data: $data")
+
+        val type = data["type"]?.lowercase()
+        if (type == "in_app") {
+            val activity = currentActivityRef?.get()
+            if (activity != null) {
+                handleSocketNotification(data)
+                return
+            }
+            PushAppLogger.warn(
+                "PushApp",
+                "in_app FCM received with no foreground activity — showing system notification fallback",
+            )
+        }
+
+        PushNotificationDisplay.displayFromData(context, data)
     }
 
     private fun handleSocketMessage(data: Map<String, Any>) {
@@ -656,7 +1505,7 @@ class PushApp private constructor() {
 
     fun handleSocketNotification(data: Map<String, String>) {
         val activity = currentActivityRef?.get() ?: run {
-            Log.w("PushApp", "No active activity available to show in-app notification")
+            PushAppLogger.warn("PushApp", "No active activity available to show in-app notification")
             return
         }
 
@@ -717,18 +1566,18 @@ class PushApp private constructor() {
                             val inAppDisplay = InAppDisplay(activity)
                             inAppDisplay.showInApps(inAppItems) // Sequential display
                         } catch (e: Exception) {
-                            Log.e("PushApp", "Error showing in-app notification: ${e.message}")
+                            PushAppLogger.error("PushApp", "Error showing in-app notification: ${e.message}")
                         }
                     }
                 } else {
-                    Log.w("PushApp", "No valid in-app items found in socket notification")
+                    PushAppLogger.warn("PushApp", "No valid in-app items found in socket notification")
                 }
 
             } catch (e: Exception) {
-                Log.e("PushApp", "Failed to parse in-app data: ${e.message}")
+                PushAppLogger.error("PushApp", "Failed to parse in-app data: ${e.message}")
             }
         } else {
-            Log.d("PushApp", "Notification is not in-app or data is missing")
+            PushAppLogger.debug("PushApp", "Notification is not in-app or data is missing")
         }
     }
 

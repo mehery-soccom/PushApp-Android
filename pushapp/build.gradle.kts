@@ -14,6 +14,7 @@ android {
         minSdk = 28
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
+        buildConfigField("String", "VERSION_NAME", "\"1.1.0\"")
     }
 
     buildTypes {
@@ -35,9 +36,9 @@ android {
         jvmTarget = "11"
     }
 
-    // ✅ Enable Compose
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     // ✅ Use same compiler extension version as app
